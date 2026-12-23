@@ -5,4 +5,5 @@
 /vendor
 /veseer
 /*.db*
+/*.vexidx*
 /veseer*.tar.*
