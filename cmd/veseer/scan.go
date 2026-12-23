@@ -29,6 +29,7 @@ import (
 
 	datastore "github.com/ComplianceAsCode/veseer/datastore"
 	ds_sqlite "github.com/ComplianceAsCode/veseer/datastore/sqlite"
+	"github.com/ComplianceAsCode/veseer/datastore/vexidx"
 	image "github.com/ComplianceAsCode/veseer/image"
 	output "github.com/ComplianceAsCode/veseer/output"
 	"github.com/ComplianceAsCode/veseer/util"
@@ -94,6 +95,15 @@ var scanCmd = &cli.Command{
 			Value:   "",
 			Usage:   "where to look for the matcher DB",
 			EnvVars: []string{"DB_PATH"},
+		},
+		&cli.GenericFlag{
+			Name: "backend",
+			Value: &EnumValue{
+				Enum:    []string{backendAuto, backendSQLite, backendVexidx},
+				Default: backendAuto,
+			},
+			Usage:   "vulnerability store backend (auto, sqlite, vexidx)",
+			EnvVars: []string{"BACKEND"},
 		},
 		&cli.PathFlag{
 			Name:  "catalog-path",
@@ -194,6 +204,12 @@ func scanWithStatus(c *cli.Context, exitCode *int) (err error) {
 		err = errors.Join(err, closeScanResources(ctx, li, fa))
 	}()
 
+	backendFlag := c.String("backend")
+	prelimBackend, err := resolveBackend(backendFlag, dbPath)
+	if err != nil {
+		return err
+	}
+
 	switch {
 	case dbPath != "":
 	case dbURL != "":
@@ -204,7 +220,7 @@ func scanWithStatus(c *cli.Context, exitCode *int) (err error) {
 		}
 	default:
 		var err error
-		dbPath, err = getDefaultDBPath()
+		dbPath, err = getDefaultDBPathForBackend(prelimBackend)
 		if err != nil {
 			return err
 		}
@@ -214,31 +230,50 @@ func scanWithStatus(c *cli.Context, exitCode *int) (err error) {
 		return fmt.Errorf("unable to get database path")
 	}
 
-	matcherStore, err := ds_sqlite.NewSQLiteMatcherStore(dbPath, true)
+	backend, err := resolveBackend(backendFlag, dbPath)
 	if err != nil {
-		return fmt.Errorf("error creating sqlite backend: %v", err)
-	}
-	cl := &http.Client{
-		Timeout: 10 * time.Second,
+		return err
 	}
 
-	matcherOpts := &libvuln.Options{
-		Client:                   cl,
-		Store:                    matcherStore,
-		Locker:                   NewLocalLockSource(),
-		DisableBackgroundUpdates: true,
-		UpdateWorkers:            1,
-		MatcherNames:             []string{"rhel"},
-		// TODO: Do we actually need updaters for the report operation?
-		// UpdaterSets:              []string{"rhel-vex", "cvss"},
-		UpdaterSets: []string{},
-		Enrichers: []driver.Enricher{
-			&cvss.Enricher{},
-		},
-	}
-	lv, err := libvuln.New(ctx, matcherOpts)
-	if err != nil {
-		return fmt.Errorf("error creating Libvuln: %v", err)
+	var (
+		lv       *libvuln.Libvuln
+		vexIndex *vexidx.Index
+	)
+	if backend == backendVexidx {
+		vexIndex, err = vexidx.Open(dbPath)
+		if err != nil {
+			return fmt.Errorf("error opening vexidx backend: %v", err)
+		}
+		defer func() {
+			err = errors.Join(err, vexIndex.Close())
+		}()
+	} else {
+		matcherStore, err := ds_sqlite.NewSQLiteMatcherStore(dbPath, true)
+		if err != nil {
+			return fmt.Errorf("error creating sqlite backend: %v", err)
+		}
+		cl := &http.Client{
+			Timeout: 10 * time.Second,
+		}
+
+		matcherOpts := &libvuln.Options{
+			Client:                   cl,
+			Store:                    matcherStore,
+			Locker:                   NewLocalLockSource(),
+			DisableBackgroundUpdates: true,
+			UpdateWorkers:            1,
+			MatcherNames:             []string{"rhel"},
+			// TODO: Do we actually need updaters for the report operation?
+			// UpdaterSets:              []string{"rhel-vex", "cvss"},
+			UpdaterSets: []string{},
+			Enrichers: []driver.Enricher{
+				&cvss.Enricher{},
+			},
+		}
+		lv, err = libvuln.New(ctx, matcherOpts)
+		if err != nil {
+			return fmt.Errorf("error creating Libvuln: %v", err)
+		}
 	}
 
 	indexerOpts := &libindex.Options{
@@ -289,7 +324,11 @@ func scanWithStatus(c *cli.Context, exitCode *int) (err error) {
 	}
 	err = scanWithCatalogValidation(ctx, catalogReader, ir, func() error {
 		var err error
-		vr, err = lv.Scan(ctx, ir)
+		if backend == backendVexidx {
+			vr, err = vexIndex.Scan(ctx, ir)
+		} else {
+			vr, err = lv.Scan(ctx, ir)
+		}
 		return err
 	})
 	if err != nil {

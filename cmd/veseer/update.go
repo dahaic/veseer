@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	ds_sqlite "github.com/ComplianceAsCode/veseer/datastore/sqlite"
+	"github.com/ComplianceAsCode/veseer/datastore/vexidx"
 	"github.com/quay/claircore"
 	"github.com/quay/claircore/libvuln"
 	"github.com/quay/claircore/libvuln/driver"
@@ -57,6 +59,25 @@ var updateCmd = &cli.Command{
 			Usage:   "where to look for the matcher DB",
 			EnvVars: []string{"DB_PATH"},
 		},
+		&cli.GenericFlag{
+			Name: "backend",
+			Value: &EnumValue{
+				Enum:    []string{backendAuto, backendSQLite, backendVexidx},
+				Default: backendAuto,
+			},
+			Usage:   "vulnerability store backend (auto, sqlite, vexidx)",
+			EnvVars: []string{"BACKEND"},
+		},
+		&cli.StringFlag{
+			Name:    "vex-url",
+			Usage:   "override Red Hat CSAF VEX feed base URL",
+			EnvVars: []string{"VEX_URL"},
+		},
+		&cli.PathFlag{
+			Name:    "vex-archive",
+			Usage:   "local .tar.zst CSAF VEX archive for offline vexidx build",
+			EnvVars: []string{"VEX_ARCHIVE"},
+		},
 		&cli.BoolFlag{
 			Name:  "allow-updating-old-database",
 			Usage: allowUpdatingOldDatabaseUsage,
@@ -67,10 +88,20 @@ var updateCmd = &cli.Command{
 func update(c *cli.Context) error {
 	ctx := c.Context
 	dbPath := c.String("db-path")
+	vexURL := c.String("vex-url")
+	vexArchive := c.Path("vex-archive")
 	allowUpdatingOldDatabase := c.Bool("allow-updating-old-database")
+
+	backend, err := resolveBackend(c.String("backend"), dbPath)
+	if err != nil {
+		return err
+	}
+	if vexArchive != "" && backend != backendVexidx {
+		return fmt.Errorf("--vex-archive is only supported with --backend=vexidx (or a .vexidx --db-path)")
+	}
+
 	if dbPath == "" {
-		var err error
-		dbPath, err = getDefaultDBPath()
+		dbPath, err = getDefaultDBPathForBackend(backend)
 		if err != nil {
 			return err
 		}
@@ -81,13 +112,23 @@ func update(c *cli.Context) error {
 			}
 		}
 	}
+
+	cl := &http.Client{
+		Timeout: 10 * time.Minute,
+	}
+
+	if backend == backendVexidx {
+		return updateVexidx(ctx, dbPath, vexURL, vexArchive, allowUpdatingOldDatabase, cl)
+	}
+
 	matcherStore, err := ds_sqlite.NewSQLiteMatcherStore(dbPath, true)
 	if err != nil {
 		return fmt.Errorf("error creating sqlite backend: %v", err)
 	}
 
-	cl := &http.Client{
-		Timeout: 10 * time.Minute,
+	updaterSets := []string{"rhel-vex", "clair.cvss"}
+	if vexURL != "" {
+		updaterSets = []string{"rhel-vex"}
 	}
 
 	matcherOpts := &libvuln.Options{
@@ -100,14 +141,19 @@ func update(c *cli.Context) error {
 		// We don't need matchers for update procedure
 		MatcherNames: []string{},
 		// Limit CVE feed and enrichment updaters to RHEL ecosystem
-		UpdaterSets: []string{"rhel-vex", "clair.cvss"},
+		UpdaterSets: updaterSets,
 		UpdaterConfigs: map[string]driver.ConfigUnmarshaler{
 			"rhel-vex": func(v any) error {
 				switch cfg := v.(type) {
 				case *vex.FactoryConfig:
 					cfg.CompressedFileTimeout = claircore.Duration(10 * time.Minute)
+					if vexURL != "" {
+						cfg.URL = vexURL
+					}
 				case *vex.UpdaterConfig:
-					// No additional configuration needed for individual updaters.
+					if vexURL != "" {
+						cfg.URL = vexURL
+					}
 				default:
 					return fmt.Errorf("unexpected config type: %T", v)
 				}
@@ -156,6 +202,46 @@ func update(c *cli.Context) error {
 	}
 	if err := matcherStore.VacuumDatabase(ctx); err != nil {
 		return fmt.Errorf("error vacuum database : %v", err)
+	}
+	return nil
+}
+
+func updateVexidx(
+	ctx context.Context,
+	dbPath string,
+	vexURL string,
+	vexArchive string,
+	allowUpdatingOldDatabase bool,
+	cl *http.Client,
+) error {
+	var lastUpdate time.Time
+	if existing, err := vexidx.Open(dbPath); err == nil {
+		lastUpdate = existing.Stats().FeedTimestamp
+		_ = existing.Close()
+	}
+
+	if !lastUpdate.IsZero() && vexArchive == "" {
+		fmt.Printf("Last update: %s (%s ago)\n", lastUpdate.Format(time.RFC1123), time.Since(lastUpdate).Round(time.Second))
+		if time.Since(lastUpdate) > oldDatabaseThresholdDuration && !allowUpdatingOldDatabase {
+			return fmt.Errorf(
+				"Database more than %s old, refusing to update. Delete the database at %s and run this command again.",
+				formatDatabaseAgeThreshold(oldDatabaseThresholdDuration),
+				dbPath,
+			)
+		}
+	} else {
+		fmt.Println("No previous updates found in database")
+	}
+
+	_, err := vexidx.Sync(ctx, vexidx.UpdateOptions{
+		DBPath:         dbPath,
+		BaseURL:        vexURL,
+		ArchivePath:    vexArchive,
+		Client:         cl,
+		ArchiveTimeout: 10 * time.Minute,
+	})
+	if err != nil {
+		return fmt.Errorf("error updating vexidx database: %w", err)
 	}
 	return nil
 }
