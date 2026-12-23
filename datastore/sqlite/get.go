@@ -96,6 +96,16 @@ func (ms *sqliteMatcherStore) Get(ctx context.Context, records []*claircore.Inde
 				return nil, fmt.Errorf("failed parse issued date: %v", err)
 			}
 
+			if opts.Vulnerable != nil {
+				vulnerable, err := opts.Vulnerable(ctx, record, v)
+				if err != nil {
+					return nil, err
+				}
+				if !vulnerable {
+					continue
+				}
+			}
+
 			rid := record.Package.ID
 			if _, ok := vulnSet[rid]; !ok {
 				vulnSet[rid] = make(map[string]struct{})

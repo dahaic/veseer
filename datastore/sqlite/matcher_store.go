@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	migrations "github.com/ComplianceAsCode/veseer/datastore/sqlite/migrations"
 	version "github.com/hashicorp/go-version"
@@ -24,8 +25,12 @@ type sqliteMatcherStore struct {
 	conn *sql.DB
 }
 
+var registerVersionInOnce sync.Once
+
 func NewSQLiteMatcherStore(DSN string, doMigration bool) (*sqliteMatcherStore, error) {
-	sqlite.MustRegisterDeterministicScalarFunction("version_in", 2, _sqliteVersionIn)
+	registerVersionInOnce.Do(func() {
+		sqlite.MustRegisterDeterministicScalarFunction("version_in", 2, _sqliteVersionIn)
+	})
 	db, err := sql.Open("sqlite", DSN)
 	if err != nil {
 		return nil, err
